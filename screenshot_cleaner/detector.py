@@ -1,17 +1,20 @@
-"""Screenshot discovery and local heuristic pre-screening.
+"""Screenshot discovery and local heuristic pre-screening (v0.2).
 
-Designed as Stage 1 of a two-stage (local rules + AI visual review) pipeline:
+Designed as Stage 1 of a two-stage (local rules + AI 3-tier visual review) pipeline:
 - Strictly matches top-level default macOS screenshot filenames (Chinese & English).
 - Never touches subdirectories, non-screenshot files, or user-renamed images.
+- Tracks capture age (72h cooldown protection) and macOS Spotlight last-used date
+  (`kMDItemLastUsedDate`, avoiding unreliable POSIX atime).
 - Detects micro/blank accidental captures, exact duplicates, burst captures,
-  and split-screen sidebar differences so AI sidebars with distinct notes are
-  never falsely flagged as duplicates.
+  and empirically calibrated visual similarity pairs without auto-trashing
+  text-heavy split-screen study notes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +27,6 @@ try:
 except ImportError:
     HAS_PIL = False
 
-# Default macOS screenshot filename patterns (zh-Hans, zh-Hant, en-US, etc.)
 SCREENSHOT_PATTERNS = [
     re.compile(r"^截屏\d{4}-\d{2}-\d{2}\s+\d{2}\.\d{2}\.\d{2}(?:\s*\(\d+\))?\.(png|jpg|jpeg|heic)$", re.IGNORECASE),
     re.compile(r"^螢幕截圖\s*\d{4}-\d{2}-\d{2}\s+.*\.(png|jpg|jpeg|heic)$", re.IGNORECASE),
@@ -42,6 +44,9 @@ class ScreenshotRecord:
     size_bytes: int
     mtime_iso: str
     captured_at: Optional[str] = None
+    age_hours: float = 0.0
+    last_used_at: Optional[str] = None
+    in_cooldown: bool = False
     sha256: str = ""
     width: Optional[int] = None
     height: Optional[int] = None
@@ -50,7 +55,7 @@ class ScreenshotRecord:
     main_dhash: Optional[str] = None
     sidebar_dhash: Optional[str] = None
     flags: List[str] = field(default_factory=list)
-    recommendation: str = "ai_review"  # auto_trash_candidate | protect_sidebar_diff | ai_review
+    recommendation: str = "ai_review"  # auto_trash_candidate | protect_sidebar_diff | similar_pair_review | ai_review
     reason: str = ""
     related_to: Optional[str] = None
 
@@ -73,6 +78,29 @@ def parse_capture_time(filename: str, fallback_mtime: float) -> datetime:
         except ValueError:
             pass
     return datetime.fromtimestamp(fallback_mtime)
+
+
+def query_macos_last_used(path: Path) -> Optional[str]:
+    """Query macOS Spotlight `kMDItemLastUsedDate` (more reliable than POSIX atime).
+
+    Returns ISO-like timestamp string if available, else None (e.g. non-macOS,
+    unindexed file, or sandboxed environment).
+    """
+    try:
+        res = subprocess.run(
+            ["mdls", "-raw", "-name", "kMDItemLastUsedDate", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode != 0:
+            return None
+        val = res.stdout.strip()
+        if not val or val == "(null)":
+            return None
+        return val
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def compute_sha256(path: Path) -> str:
@@ -103,13 +131,10 @@ def hamming_distance(hex_a: Optional[str], hex_b: Optional[str]) -> Optional[int
     return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
 
 
-def inspect_image(path: Path) -> Tuple[Optional[int], Optional[int], Optional[float], Optional[str], Optional[str], Optional[str]]:
-    """Inspect image dimensions, luminance stddev, and split-region dHashes.
-
-    Splits the frame into main content (left 70%) and sidebar (right 30%) to
-    avoid false-positive deduplication when an AI/notes sidebar changes while
-    the main video/slide stays identical.
-    """
+def inspect_image(
+    path: Path,
+) -> Tuple[Optional[int], Optional[int], Optional[float], Optional[str], Optional[str], Optional[str]]:
+    """Inspect image dimensions, luminance stddev, and split-region dHashes."""
     if not HAS_PIL:
         return None, None, None, None, None, None
 
@@ -135,10 +160,15 @@ def scan_desktop(
     burst_window_seconds: int = 10,
     near_dup_hamming: int = 6,
     sidebar_diff_hamming: int = 10,
+    cooldown_hours: float = 72.0,
+    now: Optional[datetime] = None,
+    check_last_used: bool = True,
 ) -> List[ScreenshotRecord]:
     """Scan top-level desktop screenshots and annotate heuristic signals."""
     if not desktop_dir.is_dir():
         raise FileNotFoundError(f"Desktop directory not found: {desktop_dir}")
+
+    ref_now = now or datetime.now()
 
     candidates: List[Tuple[datetime, Path]] = []
     for entry in desktop_dir.iterdir():
@@ -155,6 +185,9 @@ def scan_desktop(
         st = path.stat()
         sha = compute_sha256(path)
         w, h, stddev, full_h, main_h, side_h = inspect_image(path)
+        age_hours = max(0.0, round((ref_now - cap_dt).total_seconds() / 3600.0, 2))
+        in_cooldown = age_hours < cooldown_hours
+        last_used = query_macos_last_used(path) if check_last_used else None
 
         rec = ScreenshotRecord(
             filename=path.name,
@@ -162,6 +195,9 @@ def scan_desktop(
             size_bytes=st.st_size,
             mtime_iso=datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
             captured_at=cap_dt.isoformat(timespec="seconds"),
+            age_hours=age_hours,
+            last_used_at=last_used,
+            in_cooldown=in_cooldown,
             sha256=sha,
             width=w,
             height=h,
@@ -171,7 +207,7 @@ def scan_desktop(
             sidebar_dhash=side_h,
         )
 
-        # 1. Exact duplicate check
+        # 1. Exact duplicate check (bypasses cooldown)
         if sha in seen_sha:
             rec.flags.append("exact_duplicate")
             rec.recommendation = "auto_trash_candidate"
@@ -180,7 +216,7 @@ def scan_desktop(
         else:
             seen_sha[sha] = path.name
 
-        # 2. Micro / blank accidental screenshot check
+        # 2. Micro / blank accidental screenshot check (bypasses cooldown)
         is_tiny_area = (w is not None and h is not None and (w * h) < 120_000)
         is_micro_file = st.st_size < micro_bytes_threshold
         is_low_info = (stddev is not None and stddev < blank_stddev_threshold)
@@ -194,16 +230,19 @@ def scan_desktop(
             if rec.recommendation == "ai_review":
                 rec.reason = f"Very low visual variance (stddev={stddev}); likely blank/empty screen"
 
+        # 3. Cooldown annotation for non-hard-junk captures
+        if in_cooldown and rec.recommendation != "auto_trash_candidate":
+            rec.flags.append("cooldown_protected")
+
         records.append(rec)
 
-    # 3. Pairwise burst & split-region similarity analysis
+    # 4. Pairwise burst & split-region similarity analysis
     for idx, curr in enumerate(records):
         if "exact_duplicate" in curr.flags:
             continue
         curr_dt = datetime.fromisoformat(curr.captured_at) if curr.captured_at else None
 
         for prev in records[:idx]:
-            # Burst capture detection (e.g., <= 10s apart; often captures macOS floating thumbnail)
             if curr_dt and prev.captured_at:
                 prev_dt = datetime.fromisoformat(prev.captured_at)
                 delta_sec = abs((curr_dt - prev_dt).total_seconds())
@@ -212,15 +251,10 @@ def scan_desktop(
                     if not curr.related_to:
                         curr.related_to = prev.filename
 
-            # Split-region dHash comparison
             full_dist = hamming_distance(curr.full_dhash, prev.full_dhash)
             main_dist = hamming_distance(curr.main_dhash, prev.main_dhash)
             side_dist = hamming_distance(curr.sidebar_dhash, prev.sidebar_dhash)
 
-            # Calibrated similarity check:
-            # - full_d <= 10 catches real Retina near-duplicates (e.g., full_d=7..9)
-            # - Never auto-trash on perceptual hash alone because text-heavy sidebars
-            #   can differ completely while keeping full_d <= 10; route to Stage 2 review.
             if full_dist is not None and full_dist <= max(near_dup_hamming, 10):
                 if "similar_pair_review" not in curr.flags:
                     curr.flags.append("similar_pair_review")
@@ -240,7 +274,12 @@ def scan_desktop(
                         f"Visually similar to {prev.filename} (full_d={full_dist}, sidebar_d={side_dist}) — "
                         f"compare text/sidebar content and check for burst thumbnail artifacts in Stage 2"
                     )
-            elif main_dist is not None and side_dist is not None and main_dist <= near_dup_hamming and side_dist >= sidebar_diff_hamming:
+            elif (
+                main_dist is not None
+                and side_dist is not None
+                and main_dist <= near_dup_hamming
+                and side_dist >= sidebar_diff_hamming
+            ):
                 if "sidebar_diff_protected" not in curr.flags:
                     curr.flags.append("sidebar_diff_protected")
                     curr.related_to = prev.filename

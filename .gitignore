@@ -8,4 +8,5 @@ build/
 *.egg-info/
 .DS_Store
 .screenshot-trash/
+.screenshot-cleaner-rules.json
 *.log
