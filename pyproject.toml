@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desktop-screenshot-cleaner"
+version = "0.1.0"
+description = "Safe, two-stage macOS desktop screenshot cleaner with split-screen sidebar protection and sandbox-aware Trash fallback."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["macos", "screenshot", "cleaner", "automation", "ai-agent", "deduplication"]
+dependencies = []
+
+[project.optional-dependencies]
+vision = ["Pillow>=10.0.0"]
+
+[project.scripts]
+desktop-screenshot-cleaner = "screenshot_cleaner.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["screenshot_cleaner*"]
