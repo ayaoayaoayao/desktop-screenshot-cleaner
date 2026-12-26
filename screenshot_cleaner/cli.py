@@ -133,7 +133,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
     archive_results = []
     if args.archive_dir:
-        archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "截图归档") if args.archive_dir else (desktop / "截图归档")
+        archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "ClipArchive") if args.archive_dir else (desktop / "ClipArchive")
         archive_results = archive_eligible_screenshots(
             desktop_dir=desktop,
             archive_dir=archive_dir,
@@ -188,7 +188,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
         restored = restore_from_archive(desktop, filename=args.filename)
         print(json.dumps({"restored_count": len(restored), "restored": restored}, ensure_ascii=False, indent=2))
         return 0
-    archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "截图归档")
+    archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "ClipArchive")
     is_dry = (args.mode == "shadow") or args.dry_run
     results = archive_eligible_screenshots(
         desktop_dir=desktop,
@@ -346,7 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=cmd_apply)
 
     p_arch = sub.add_parser("archive", help="Opt-in daily/monthly archiver for aged permanent keep screenshots (never touches keep_until).")
-    p_arch.add_argument("--archive-dir", default=None, help="Archive root directory (default: <desktop>/截图归档).")
+    p_arch.add_argument("--archive-dir", default=None, help="Archive root directory (default: <desktop>/ClipArchive).")
     p_arch.add_argument("--after-days", type=float, default=7.0, help="Minimum age in days before archiving (default: 7).")
     p_arch.add_argument("--granularity", choices=["day", "month"], default="day", help="Folder granularity: day (YYYY-MM-DD, default) or month (YYYY-MM).")
     p_arch.add_argument("--mode", choices=["shadow", "auto"], default="shadow", help="shadow (preview only) or auto (move eligible keep screenshots).")
