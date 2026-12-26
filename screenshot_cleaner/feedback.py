@@ -1,46 +1,41 @@
-"""User feedback rule memory and dual-metric rollout tracker (v0.2).
+"""User feedback rule memory and rollout graduation tracker backed by SQLite (v0.4.0).
 
-Stores:
-1. `<desktop>/.screenshot-cleaner-rules.json`:
-   User corrections and standing preferences learned over time (e.g.,
-   "Pricing pages under 72h -> ask", "Receipts with local PDF copy -> trash").
-2. `<desktop>/.screenshot-trash/metrics.jsonl`:
-   Per-run audit metrics tracking:
-   - false_positives (mistakes corrected by user; target: 0)
-   - ask_count (number of gray-zone questions asked; target: <= 2/run)
-   Used to evaluate Week-1 shadow rollout readiness before switching to auto mode.
+Stores in `<desktop>/.screenshot-cleaner/cleaner.db`:
+1. `rules` table: user corrections and standing preferences learned over time.
+2. `metrics` table: per-run audit metrics tracking `false_positives` (target: 0)
+   and `ask_count` (target: <= 2.0/run).
+
+Graduation policy (v0.4.0):
+- Evaluates **5 cumulative valid runs** by default (`window_days=None`) so
+  low-volume days without screenshots never reset graduation progress.
 """
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .trash import TRASH_DIR_NAME
-
-RULES_FILENAME = ".screenshot-cleaner-rules.json"
-METRICS_FILENAME = "metrics.jsonl"
+from .store import db_path, get_connection, load_config
 
 
 def rules_path(desktop_dir: Path) -> Path:
-    return desktop_dir / RULES_FILENAME
+    return db_path(desktop_dir)
 
 
 def metrics_path(desktop_dir: Path) -> Path:
-    return desktop_dir / TRASH_DIR_NAME / METRICS_FILENAME
+    return db_path(desktop_dir)
 
 
 def load_rules(desktop_dir: Path) -> List[Dict]:
-    path = rules_path(desktop_dir)
-    if not path.exists():
-        return []
+    conn = get_connection(desktop_dir)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
-        return []
+        rows = conn.execute(
+            "SELECT id, created_at, action, rule, source_file FROM rules ORDER BY id ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 def add_rule(
@@ -57,24 +52,38 @@ def add_rule(
     if not cleaned_rule:
         raise ValueError("Rule text cannot be empty.")
 
-    existing = load_rules(desktop_dir)
-    for item in existing:
-        if item.get("rule") == cleaned_rule and item.get("action") == action:
-            return item
+    conn = get_connection(desktop_dir)
+    try:
+        existing = conn.execute(
+            "SELECT id, created_at, action, rule, source_file FROM rules WHERE action = ? AND rule = ?",
+            (action, cleaned_rule),
+        ).fetchone()
+        if existing:
+            return dict(existing)
 
-    entry = {
-        "id": f"rule-{len(existing) + 1:03d}",
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "action": action,
-        "rule": cleaned_rule,
-        "source_file": source_file,
-    }
-    existing.append(entry)
-    rules_path(desktop_dir).write_text(
-        json.dumps(existing, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return entry
+        count = conn.execute("SELECT COUNT(*) FROM rules").fetchone()[0]
+        next_num = count + 1
+        while conn.execute("SELECT 1 FROM rules WHERE id = ?", (f"rule-{next_num:03d}",)).fetchone():
+            next_num += 1
+
+        entry = {
+            "id": f"rule-{next_num:03d}",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "action": action,
+            "rule": cleaned_rule,
+            "source_file": source_file,
+        }
+        conn.execute(
+            """
+            INSERT INTO rules (id, created_at, action, rule, source_file)
+            VALUES (:id, :created_at, :action, :rule, :source_file)
+            """,
+            entry,
+        )
+        conn.commit()
+        return entry
+    finally:
+        conn.close()
 
 
 def record_metrics(
@@ -88,50 +97,68 @@ def record_metrics(
     notes: str = "",
     timestamp: Optional[datetime] = None,
 ) -> Dict:
-    """Append one run's dual-metric evaluation entry to metrics.jsonl."""
-    mpath = metrics_path(desktop_dir)
-    mpath.parent.mkdir(parents=True, exist_ok=True)
-
+    """Append one run's dual-metric evaluation entry to SQLite."""
     entry = {
         "timestamp": (timestamp or datetime.now()).isoformat(timespec="seconds"),
         "mode": mode,
-        "total_scanned": total_scanned,
-        "trash_count": trash_count,
-        "keep_count": keep_count,
-        "ask_count": ask_count,
-        "false_positives": false_positives,
-        "notes": notes,
+        "total_scanned": int(total_scanned),
+        "trash_count": int(trash_count),
+        "keep_count": int(keep_count),
+        "ask_count": int(ask_count),
+        "false_positives": int(false_positives),
+        "notes": notes or "",
     }
-    with mpath.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    conn = get_connection(desktop_dir)
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO metrics
+            (timestamp, mode, total_scanned, trash_count, keep_count, ask_count, false_positives, notes)
+            VALUES (:timestamp, :mode, :total_scanned, :trash_count, :keep_count, :ask_count, :false_positives, :notes)
+            """,
+            entry,
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return entry
 
 
 def summarize_metrics(
     desktop_dir: Path,
-    window_days: int = 7,
-    min_runs: int = 7,
-    max_avg_ask: float = 2.0,
+    window_days: Optional[int] = None,
+    min_runs: Optional[int] = None,
+    max_avg_ask: Optional[float] = None,
     now: Optional[datetime] = None,
 ) -> Dict:
-    """Summarize rollout metrics over the last `window_days` days."""
-    mpath = metrics_path(desktop_dir)
+    """Summarize rollout metrics cumulatively (default) or over `window_days`."""
+    cfg = load_config(desktop_dir)
+    target_min_runs = int(min_runs if min_runs is not None else cfg.get("shadow_min_runs", 5))
+    target_max_ask = float(max_avg_ask if max_avg_ask is not None else cfg.get("shadow_max_avg_ask", 2.0))
+
     ref_now = now or datetime.now()
-    cutoff = ref_now - timedelta(days=window_days)
+    cutoff = (ref_now - timedelta(days=window_days)) if window_days is not None else None
+
+    conn = get_connection(desktop_dir)
+    try:
+        rows = conn.execute(
+            "SELECT timestamp, mode, total_scanned, trash_count, keep_count, ask_count, false_positives, notes "
+            "FROM metrics ORDER BY timestamp ASC"
+        ).fetchall()
+    finally:
+        conn.close()
 
     entries: List[Dict] = []
-    if mpath.exists():
-        for line in mpath.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+    for row in rows:
+        item = dict(row)
+        if cutoff is not None:
             try:
-                item = json.loads(line)
                 ts = datetime.fromisoformat(item["timestamp"])
-                if ts >= cutoff:
-                    entries.append(item)
-            except (json.JSONDecodeError, KeyError, ValueError):
+                if ts < cutoff:
+                    continue
+            except ValueError:
                 continue
+        entries.append(item)
 
     run_entries = [e for e in entries if e.get("mode") in {"shadow", "auto"}]
     total_runs = len(run_entries)
@@ -140,21 +167,22 @@ def summarize_metrics(
     avg_ask = round(total_ask / total_runs, 2) if total_runs > 0 else 0.0
 
     ready_for_auto = (
-        total_runs >= min_runs
+        total_runs >= target_min_runs
         and total_fp == 0
-        and avg_ask <= max_avg_ask
+        and avg_ask <= target_max_ask
     )
 
     return {
         "window_days": window_days,
+        "evaluation_mode": "cumulative" if window_days is None else f"last_{window_days}_days",
         "total_runs": total_runs,
         "total_false_positives": total_fp,
         "total_ask": total_ask,
         "avg_ask_per_run": avg_ask,
         "graduation_criteria": {
-            "min_runs": min_runs,
+            "min_runs": target_min_runs,
             "max_false_positives": 0,
-            "max_avg_ask_per_run": max_avg_ask,
+            "max_avg_ask_per_run": target_max_ask,
         },
         "ready_for_auto": ready_for_auto,
     }

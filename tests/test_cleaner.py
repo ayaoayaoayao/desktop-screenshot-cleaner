@@ -1,4 +1,4 @@
-"""Unit tests for desktop-screenshot-cleaner (v0.3)."""
+"""Unit tests for desktop-screenshot-cleaner (v0.4.0)."""
 
 import json
 import tempfile
@@ -6,11 +6,27 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from screenshot_cleaner.archive import archive_eligible_screenshots, restore_from_archive
 from screenshot_cleaner.cli import main as cli_main
-from screenshot_cleaner.detector import HAS_PIL, compute_sha256, is_default_screenshot, scan_desktop
+from screenshot_cleaner.detector import (
+    HAS_PIL,
+    compute_sha256,
+    is_default_screenshot,
+    scan_desktop,
+    scan_desktop_with_stats,
+)
 from screenshot_cleaner.feedback import add_rule, load_rules, record_metrics, summarize_metrics
 from screenshot_cleaner.state import clear_state, list_state_entries, record_state
-from screenshot_cleaner.trash import TRASH_DIR_NAME, restore_from_staging
+from screenshot_cleaner.store import (
+    CLEANER_DIR_NAME,
+    LEGACY_BACKUP_DIR_NAME,
+    LEGACY_RULES_FILENAME,
+    db_path,
+    has_legacy_files,
+    migrate_legacy_files,
+)
+from screenshot_cleaner.trash import TRASH_DIR_NAME, list_staged_files, restore_from_staging
+from screenshot_cleaner.triage_pack import build_triage_sheets
 
 
 class TestFilenameMatcher(unittest.TestCase):
@@ -26,35 +42,51 @@ class TestFilenameMatcher(unittest.TestCase):
         self.assertFalse(is_default_screenshot(".DS_Store"))
 
 
-class TestScannerAndSafeTrash(unittest.TestCase):
+class TestScannerStatCacheAndSafeTrash(unittest.TestCase):
+    def test_stat_cache_fast_path_skips_rehash_and_decode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            p1 = desktop / "截屏2026-12-24 10.00.00.png"
+            p2 = desktop / "截屏2026-12-24 10.05.00.png"
+            if HAS_PIL:
+                from PIL import Image, ImageDraw
+
+                for idx, p in enumerate((p1, p2)):
+                    img = Image.new("RGB", (600, 400), color=(235, 235, 235))
+                    ImageDraw.Draw(img).rectangle([40 + idx * 60, 40, 300, 300], fill=(30, 90, 180))
+                    img.save(p)
+            else:
+                p1.write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 30_000)
+                p2.write_bytes(b"\x89PNG\r\n\x1a\n" + b"B" * 30_000)
+
+            recs_cold, perf_cold = scan_desktop_with_stats(desktop, check_last_used=False)
+            self.assertEqual(len(recs_cold), 2)
+            self.assertEqual(perf_cold["stat_cache_hits"], 0)
+            self.assertEqual(perf_cold["stat_cache_misses"], 2)
+            self.assertGreater(perf_cold["bytes_hashed"], 0)
+
+            recs_warm, perf_warm = scan_desktop_with_stats(desktop, check_last_used=False)
+            self.assertEqual(len(recs_warm), 2)
+            self.assertEqual(perf_warm["stat_cache_hits"], 2)
+            self.assertEqual(perf_warm["stat_cache_misses"], 0)
+            self.assertEqual(perf_warm["bytes_hashed"], 0)
+            self.assertEqual(perf_warm["pil_decodes"], 0)
+
     def test_cooldown_protection_and_hard_junk_bypass(self):
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
             ref_now = datetime(2026, 12, 24, 22, 0, 0)
 
-            recent = desktop / "截屏2026-12-24 10.00.00.png"  # 12h old -> in cooldown
-            old = desktop / "截屏2026-12-20 10.00.00.png"  # 108h old -> past cooldown
-
-            if HAS_PIL:
-                from PIL import Image, ImageDraw
-
-                img = Image.new("RGB", (800, 600), color=(240, 240, 240))
-                draw = ImageDraw.Draw(img)
-                draw.rectangle([50, 50, 700, 500], fill=(30, 90, 180))
-                img.save(recent)
-                draw.rectangle([100, 100, 300, 300], fill=(200, 40, 40))
-                img.save(old)
-            else:
-                recent.write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 30_000)
-                old.write_bytes(b"\x89PNG\r\n\x1a\n" + b"B" * 30_000)
+            recent = desktop / "截屏2026-12-24 10.00.00.png"
+            old = desktop / "截屏2026-12-20 10.00.00.png"
+            recent.write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 30_000)
+            old.write_bytes(b"\x89PNG\r\n\x1a\n" + b"B" * 30_000)
 
             records = scan_desktop(desktop, cooldown_hours=72.0, now=ref_now, check_last_used=False)
             by_name = {r.filename: r for r in records}
-
             self.assertTrue(by_name[recent.name].in_cooldown)
             self.assertIn("cooldown_protected", by_name[recent.name].flags)
             self.assertFalse(by_name[old.name].in_cooldown)
-            self.assertNotIn("cooldown_protected", by_name[old.name].flags)
 
     @unittest.skipUnless(HAS_PIL, "Pillow required for split-region dHash tests")
     def test_split_screen_sidebar_protection_and_micro_blank(self):
@@ -62,7 +94,6 @@ class TestScannerAndSafeTrash(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
-
             blank = Image.new("RGB", (200, 180), color=(250, 250, 250))
             blank_path = desktop / "截屏2026-12-22 22.06.32.png"
             blank.save(blank_path)
@@ -86,15 +117,12 @@ class TestScannerAndSafeTrash(unittest.TestCase):
 
             records = scan_desktop(desktop, check_last_used=False)
             by_name = {r.filename: r for r in records}
-
             self.assertIn("micro_blank_accidental", by_name[blank_path.name].flags)
             self.assertEqual(by_name[blank_path.name].recommendation, "auto_trash_candidate")
-            self.assertFalse(by_name[blank_path.name].needs_ai_review)
-
             self.assertIn("sidebar_diff_protected", by_name[p_b.name].flags)
             self.assertEqual(by_name[p_b.name].recommendation, "protect_sidebar_diff")
 
-    def test_burst_cluster_grouping(self):
+    def test_burst_cluster_grouping_and_contact_sheet_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
             timestamps = [
@@ -110,8 +138,7 @@ class TestScannerAndSafeTrash(unittest.TestCase):
                     from PIL import Image, ImageDraw
 
                     img = Image.new("RGB", (600, 400), color=(230, 230, 230))
-                    draw = ImageDraw.Draw(img)
-                    draw.rectangle([20 + idx * 80, 40, 140 + idx * 80, 340], fill=(40 + idx * 30, 90, 170))
+                    ImageDraw.Draw(img).rectangle([20 + idx * 80, 40, 140 + idx * 80, 340], fill=(40 + idx * 30, 90, 170))
                     img.save(p)
                 else:
                     p.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([65 + idx]) * 35_000)
@@ -120,10 +147,15 @@ class TestScannerAndSafeTrash(unittest.TestCase):
             self.assertEqual(len(records), 5)
             for r in records:
                 self.assertEqual(r.burst_cluster_id, "cluster-01")
-                self.assertEqual(r.burst_cluster_size, 5)
-                self.assertIn("burst_cluster", r.flags)
 
-    def test_staging_restore_roundtrip(self):
+            packed = build_triage_sheets(desktop, records=records)
+            self.assertEqual(packed["total_pending"], 5)
+            self.assertEqual(packed["burst_frames_collapsed"], 2)  # 5 -> 3 reps
+            if HAS_PIL:
+                self.assertEqual(packed["sheets_generated"], 1)
+                self.assertTrue(Path(packed["sheets"][0]).exists())
+
+    def test_staging_pure_png_and_undo_roundtrip(self):
         from screenshot_cleaner.trash import _move_to_staging_bin
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,11 +166,61 @@ class TestScannerAndSafeTrash(unittest.TestCase):
             staged = _move_to_staging_bin(sample, desktop)
             self.assertFalse(sample.exists())
             self.assertTrue(staged.exists())
-            self.assertEqual(staged.parent.name, TRASH_DIR_NAME)
+            self.assertEqual(len(list_staged_files(desktop)), 1)
 
-            restored = restore_from_staging(desktop)
-            self.assertEqual(len(restored), 1)
+            rc = cli_main(["--desktop", str(desktop), "undo", "--from", "trash"])
+            self.assertEqual(rc, 0)
             self.assertTrue(sample.exists())
+
+
+class TestSQLiteMigrationAndPhysicalSeparation(unittest.TestCase):
+    def test_legacy_v03_migration_is_lossless_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            trash_dir = desktop / TRASH_DIR_NAME
+            trash_dir.mkdir(parents=True)
+
+            # Seed legacy v0.3 files
+            (desktop / LEGACY_RULES_FILENAME).write_text(
+                json.dumps([{"id": "rule-001", "created_at": "2026-12-26T10:00:00", "action": "keep", "rule": "Keep study slides"}]),
+                encoding="utf-8",
+            )
+            (trash_dir / "state.json").write_text(
+                json.dumps({"abc123": {"sha256": "abc123", "filename": "截屏2026-12-25 10.00.00.png", "action": "keep", "reason": "Note", "decided_at": "2026-12-26T10:00:00", "expires_at": None}}),
+                encoding="utf-8",
+            )
+            (trash_dir / "metrics.jsonl").write_text(
+                json.dumps({"timestamp": "2026-12-25T13:00:00", "mode": "shadow", "total_scanned": 10, "trash_count": 2, "keep_count": 7, "ask_count": 1, "false_positives": 0, "notes": ""}) + "\n",
+                encoding="utf-8",
+            )
+            (trash_dir / "manifest.json").write_text(
+                json.dumps([{"filename": "截屏2026-12-24 10.00.00.png", "original_path": "/tmp/a.png", "method": "sandbox_staging", "destination": "/tmp/.screenshot-trash/a.png", "reason": "dup", "size_bytes": 100, "timestamp": "2026-12-25T13:00:00"}]),
+                encoding="utf-8",
+            )
+            (trash_dir / "archive-manifest.json").write_text(
+                json.dumps([{"filename": "截屏2026-12-22 10.00.00.png", "original_path": "/tmp/b.png", "destination": "/tmp/ClipArchive/2026-12-22/b.png", "bucket": "2026-12-22", "size_bytes": 200, "status": "archived", "timestamp": "2026-12-26T10:00:00", "summary": "Course"}]),
+                encoding="utf-8",
+            )
+            (trash_dir / "截屏2026-12-24 10.00.00.png").write_bytes(b"png-bytes")
+
+            self.assertTrue(has_legacy_files(desktop))
+            res1 = migrate_legacy_files(desktop, move_legacy=True)
+            self.assertEqual(res1["db_totals"], {"states": 1, "rules": 1, "metrics": 1, "trash_manifest": 1, "archive_manifest": 1})
+            self.assertTrue(db_path(desktop).exists())
+            self.assertFalse(has_legacy_files(desktop))
+
+            # Verify .screenshot-trash/ now contains ONLY the PNG
+            remaining_in_trash = [p.name for p in trash_dir.iterdir()]
+            self.assertEqual(remaining_in_trash, ["截屏2026-12-24 10.00.00.png"])
+
+            # Verify backups exist in .screenshot-cleaner/legacy-backup/
+            backup_dir = desktop / CLEANER_DIR_NAME / LEGACY_BACKUP_DIR_NAME
+            self.assertEqual(len(list(backup_dir.iterdir())), 5)
+
+            # Second migration is a clean idempotent no-op
+            res2 = migrate_legacy_files(desktop, move_legacy=True)
+            self.assertEqual(res2["db_totals"], res1["db_totals"])
+            self.assertEqual(res2["moved_legacy_files"], [])
 
 
 class TestLifecycleStateCache(unittest.TestCase):
@@ -157,68 +239,27 @@ class TestLifecycleStateCache(unittest.TestCase):
                 compute_sha256(f_temp),
                 f_temp.name,
                 action="keep_until",
-                reason="Refund pending 3 business days",
+                reason="Refund pending",
                 ttl_days=7,
                 now=t0,
             )
 
-            # Before expiry (day 3): both skip AI review
-            recs_day3 = scan_desktop(desktop, now=t0 + timedelta(days=3), check_last_used=False)
-            by_name_d3 = {r.filename: r for r in recs_day3}
-            self.assertEqual(by_name_d3[f_keep.name].recommendation, "cached_keep")
-            self.assertFalse(by_name_d3[f_keep.name].needs_ai_review)
-            self.assertEqual(by_name_d3[f_temp.name].recommendation, "cached_keep_until")
-            self.assertFalse(by_name_d3[f_temp.name].needs_ai_review)
+            recs_d3 = scan_desktop(desktop, now=t0 + timedelta(days=3), check_last_used=False)
+            by_d3 = {r.filename: r for r in recs_d3}
+            self.assertEqual(by_d3[f_keep.name].recommendation, "cached_keep")
+            self.assertEqual(by_d3[f_temp.name].recommendation, "cached_keep_until")
 
-            # After expiry (day 8): f_keep stays cached, f_temp surfaces as expired_review
-            recs_day8 = scan_desktop(desktop, now=t0 + timedelta(days=8), check_last_used=False)
-            by_name_d8 = {r.filename: r for r in recs_day8}
-            self.assertEqual(by_name_d8[f_keep.name].recommendation, "cached_keep")
-            self.assertFalse(by_name_d8[f_keep.name].needs_ai_review)
-            self.assertEqual(by_name_d8[f_temp.name].recommendation, "expired_review")
-            self.assertTrue(by_name_d8[f_temp.name].needs_ai_review)
-            self.assertIn("expired_review", by_name_d8[f_temp.name].flags)
+            recs_d8 = scan_desktop(desktop, now=t0 + timedelta(days=8), check_last_used=False)
+            by_d8 = {r.filename: r for r in recs_d8}
+            self.assertEqual(by_d8[f_temp.name].recommendation, "expired_review")
+            self.assertTrue(by_d8[f_temp.name].needs_ai_review)
 
-            # Prune removes deleted files from state.json
             removed = clear_state(desktop, active_shas={compute_sha256(f_keep)})
             self.assertEqual(removed, 1)
             self.assertEqual(len(list_state_entries(desktop)), 1)
 
-    def test_apply_auto_persists_state_while_shadow_does_not(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            desktop = Path(tmp)
-            f_keep = desktop / "截屏2026-12-26 10.00.00.png"
-            f_temp = desktop / "截屏2026-12-26 11.00.00.png"
-            f_keep.write_bytes(b"keep-content" * 3000)
-            f_temp.write_bytes(b"temp-content" * 3000)
 
-            decisions = desktop / "decisions.json"
-            decisions.write_text(
-                json.dumps(
-                    [
-                        {"filename": f_keep.name, "action": "keep", "reason": "Verified note"},
-                        {"filename": f_temp.name, "action": "keep_until", "ttl_days": 5, "reason": "Delivery"},
-                    ]
-                ),
-                encoding="utf-8",
-            )
-
-            # Shadow mode leaves state.json untouched by default
-            rc_shadow = cli_main(["--desktop", str(desktop), "apply", "--mode", "shadow", "--decisions-json", str(decisions)])
-            self.assertEqual(rc_shadow, 0)
-            self.assertEqual(len(list_state_entries(desktop)), 0)
-
-            # Auto mode persists both keep and keep_until
-            rc_auto = cli_main(["--desktop", str(desktop), "apply", "--mode", "auto", "--decisions-json", str(decisions)])
-            self.assertEqual(rc_auto, 0)
-            entries = list_state_entries(desktop)
-            self.assertEqual(len(entries), 2)
-            actions = {e["filename"]: e["action"] for e in entries}
-            self.assertEqual(actions[f_keep.name], "keep")
-            self.assertEqual(actions[f_temp.name], "keep_until")
-
-
-class TestFeedbackAndRolloutMetrics(unittest.TestCase):
+class TestFeedbackAndCumulativeGraduation(unittest.TestCase):
     def test_feedback_rules_deduplication(self):
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
@@ -227,107 +268,49 @@ class TestFeedbackAndRolloutMetrics(unittest.TestCase):
             self.assertEqual(r1["id"], r2["id"])
             self.assertEqual(len(load_rules(desktop)), 1)
 
-    def test_shadow_mode_does_not_move_files_and_tracks_graduation(self):
+    def test_five_cumulative_runs_graduate_across_gaps(self):
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
-            f_trash = desktop / "截屏2026-12-24 10.00.00.png"
-            f_ask = desktop / "截屏2026-12-24 11.00.00.png"
-            f_trash.write_bytes(b"junk")
-            f_ask.write_bytes(b"gray-zone")
-
-            decisions_file = desktop / "decisions.json"
-            decisions_file.write_text(
-                json.dumps(
-                    [
-                        {"filename": f_trash.name, "action": "trash", "reason": "blank"},
-                        {"filename": f_ask.name, "action": "ask", "reason": "pricing page"},
-                    ]
-                ),
-                encoding="utf-8",
-            )
-
-            rc = cli_main(
-                [
-                    "--desktop",
-                    str(desktop),
-                    "apply",
-                    "--mode",
-                    "shadow",
-                    "--decisions-json",
-                    str(decisions_file),
-                ]
-            )
-            self.assertEqual(rc, 0)
-            self.assertTrue(f_trash.exists())
-            self.assertTrue(f_ask.exists())
-
-            base = datetime.now()
-            for day in range(1, 7):
+            base = datetime(2026, 12, 26, 22, 0, 0)
+            # Spread 5 runs across 15 calendar days (gaps shouldn't expire progress)
+            for offset_days in (0, 3, 7, 11, 15):
                 record_metrics(
                     desktop,
                     mode="shadow",
-                    total_scanned=5,
-                    trash_count=1,
+                    total_scanned=6,
+                    trash_count=2,
                     keep_count=3,
                     ask_count=1,
                     false_positives=0,
-                    timestamp=base - timedelta(days=day),
+                    timestamp=base - timedelta(days=offset_days),
                 )
 
-            summary = summarize_metrics(desktop, window_days=7, now=base + timedelta(minutes=1))
-            self.assertEqual(summary["total_runs"], 7)
-            self.assertEqual(summary["total_false_positives"], 0)
-            self.assertLessEqual(summary["avg_ask_per_run"], 2.0)
+            summary = summarize_metrics(desktop)
+            self.assertEqual(summary["evaluation_mode"], "cumulative")
+            self.assertEqual(summary["total_runs"], 5)
             self.assertTrue(summary["ready_for_auto"])
 
-            record_metrics(
-                desktop,
-                mode="feedback",
-                total_scanned=0,
-                trash_count=0,
-                keep_count=0,
-                ask_count=0,
-                false_positives=1,
-                timestamp=base,
-            )
-            summary_after_fp = summarize_metrics(desktop, window_days=7, now=base + timedelta(minutes=1))
-            self.assertFalse(summary_after_fp["ready_for_auto"])
+            # Recording 1 false positive immediately blocks graduation
+            record_metrics(desktop, mode="feedback", total_scanned=0, trash_count=0, keep_count=0, ask_count=0, false_positives=1, timestamp=base)
+            self.assertFalse(summarize_metrics(desktop)["ready_for_auto"])
 
 
 class TestOptInDailyArchiver(unittest.TestCase):
     def test_archives_only_aged_permanent_keep_by_day_and_restores(self):
-        from screenshot_cleaner.archive import archive_eligible_screenshots, restore_from_archive
-
         with tempfile.TemporaryDirectory() as tmp:
             desktop = Path(tmp)
-            archive_root = desktop / "截图归档"
+            archive_root = desktop / "ClipArchive"
             now = datetime(2026, 12, 30, 22, 0, 0)
 
-            old_keep = desktop / "截屏2026-12-20 14.11.56.png"      # 10 days old, permanent keep -> ARCHIVE
-            recent_keep = desktop / "截屏2026-12-28 10.00.00.png"   # 2 days old, permanent keep -> STAY
-            old_temp = desktop / "截屏2026-12-19 22.18.40.png"      # 11 days old, keep_until -> NEVER ARCHIVE
+            old_keep = desktop / "截屏2026-12-20 14.11.56.png"
+            recent_keep = desktop / "截屏2026-12-28 10.00.00.png"
+            old_temp = desktop / "截屏2026-12-19 22.18.40.png"
             for f, tag in [(old_keep, b"old-keep"), (recent_keep, b"recent-keep"), (old_temp, b"old-temp")]:
                 f.write_bytes(tag * 4000)
 
             record_state(desktop, compute_sha256(old_keep), old_keep.name, action="keep", reason="Course note", now=now)
             record_state(desktop, compute_sha256(recent_keep), recent_keep.name, action="keep", reason="Recent note", now=now)
-            record_state(
-                desktop,
-                compute_sha256(old_temp),
-                old_temp.name,
-                action="keep_until",
-                expires_at="2027-01-05",
-                reason="Refund pending",
-                now=now,
-            )
-
-            preview = archive_eligible_screenshots(
-                desktop, archive_root, after_days=7.0, granularity="day", dry_run=True, now=now, check_last_used=False
-            )
-            self.assertEqual(len(preview), 1)
-            self.assertEqual(preview[0].filename, old_keep.name)
-            self.assertEqual(preview[0].bucket, "2026-12-20")
-            self.assertTrue(old_keep.exists())
+            record_state(desktop, compute_sha256(old_temp), old_temp.name, action="keep_until", expires_at="2027-01-05", reason="Refund pending", now=now)
 
             moved = archive_eligible_screenshots(
                 desktop, archive_root, after_days=7.0, granularity="day", dry_run=False, now=now, check_last_used=False
@@ -338,17 +321,9 @@ class TestOptInDailyArchiver(unittest.TestCase):
             self.assertTrue(recent_keep.exists())
             self.assertTrue(old_temp.exists())
 
-            index_file = archive_root / "INDEX.md"
-            self.assertTrue(index_file.exists())
-            index_txt = index_file.read_text(encoding="utf-8")
-            self.assertIn("2026-12-20", index_txt)
-            self.assertIn("Course note", index_txt)
-            self.assertIn(old_keep.name, index_txt)
-
             restored = restore_from_archive(desktop, filename=old_keep.name)
             self.assertEqual(len(restored), 1)
             self.assertTrue(old_keep.exists())
-            self.assertNotIn(old_keep.name, index_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

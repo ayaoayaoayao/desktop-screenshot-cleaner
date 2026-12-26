@@ -1,21 +1,20 @@
-"""Opt-in daily/monthly archiver for confirmed long-term `keep` screenshots (v0.3.1).
+"""Opt-in daily/monthly archiver for confirmed long-term `keep` screenshots (v0.4.0).
 
 Design guardrails:
-- Default OFF (only runs when explicitly invoked with `--archive-dir`).
+- Default OFF (only runs when explicitly invoked).
 - Only archives screenshots already confirmed as permanent `keep` (`cached_keep`)
   whose capture age >= `after_days` (default: 7 days) and not recently opened.
 - NEVER touches `keep_until` (time-bounded proofs), `ask`, `expired_review`,
   unreviewed screenshots, subdirectories, or user-renamed files.
 - Organizes by capture date (`YYYY-MM-DD` by default, or `YYYY-MM`).
 - Automatically maintains a searchable `<archive_dir>/INDEX.md` table
-  (`Date | File | Summary`) using the saved `state.json` reason.
-- Reversible: logs every move to `<desktop>/.screenshot-trash/archive-manifest.json`
-  and never calls `rm`.
+  (`Date | File | Summary`) using the saved SQLite state reason.
+- Reversible: logs every move to `<desktop>/.screenshot-cleaner/cleaner.db`
+  (`archive_manifest` table) and never calls `rm`.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -24,9 +23,8 @@ from typing import Dict, List, Optional
 from urllib.parse import quote
 
 from .detector import scan_desktop
-from .trash import TRASH_DIR_NAME
+from .store import db_path, get_connection
 
-ARCHIVE_MANIFEST_NAME = "archive-manifest.json"
 INDEX_FILENAME = "INDEX.md"
 INDEX_HEADER = "# Screenshot Archive Index\n\n| Date | File | Summary |\n| --- | --- | --- |\n"
 
@@ -48,20 +46,33 @@ class ArchiveResult:
 
 
 def archive_manifest_path(desktop_dir: Path) -> Path:
-    return desktop_dir / TRASH_DIR_NAME / ARCHIVE_MANIFEST_NAME
+    return db_path(desktop_dir)
 
 
-def _append_archive_manifest(desktop_dir: Path, entry: Dict) -> None:
-    mpath = archive_manifest_path(desktop_dir)
-    mpath.parent.mkdir(parents=True, exist_ok=True)
-    records: List[Dict] = []
-    if mpath.exists():
-        try:
-            records = json.loads(mpath.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            records = []
-    records.append(entry)
-    mpath.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+def _record_archive_manifest(desktop_dir: Path, entry: ArchiveResult) -> None:
+    conn = get_connection(desktop_dir)
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO archive_manifest
+            (filename, original_path, destination, bucket, size_bytes, status, timestamp, summary, error, restored_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                entry.filename,
+                entry.original_path,
+                entry.destination,
+                entry.bucket,
+                int(entry.size_bytes),
+                entry.status,
+                entry.timestamp,
+                entry.summary,
+                entry.error,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _append_index_entry(archive_dir: Path, bucket: str, dest: Path, summary: str) -> None:
@@ -77,7 +88,7 @@ def _append_index_entry(archive_dir: Path, bucket: str, dest: Path, summary: str
         return
 
     existing = index_path.read_text(encoding="utf-8")
-    if f"({encoded_rel})" in existing or f"[{dest.name}]" in existing and rel_path in existing:
+    if f"({encoded_rel})" in existing or (f"[{dest.name}]" in existing and rel_path in existing):
         return
     if not existing.endswith("\n"):
         existing += "\n"
@@ -193,7 +204,7 @@ def archive_eligible_screenshots(
                 timestamp=ts,
                 summary=summary,
             )
-            _append_archive_manifest(desktop_dir, res.to_dict())
+            _record_archive_manifest(desktop_dir, res)
             results.append(res)
         except OSError as exc:
             results.append(
@@ -213,35 +224,50 @@ def archive_eligible_screenshots(
     return results
 
 
+def list_archived_entries(desktop_dir: Path) -> List[Dict]:
+    """Return active (non-restored) archived entries from SQLite."""
+    conn = get_connection(desktop_dir)
+    try:
+        rows = conn.execute(
+            "SELECT id, filename, original_path, destination, bucket, size_bytes, status, timestamp, summary "
+            "FROM archive_manifest WHERE status = 'archived' AND restored_at IS NULL ORDER BY timestamp ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def restore_from_archive(desktop_dir: Path, filename: Optional[str] = None) -> List[str]:
     """Restore archived screenshots back to Desktop and clean INDEX.md entries."""
-    mpath = archive_manifest_path(desktop_dir)
-    if not mpath.exists():
-        return []
-    try:
-        entries = json.loads(mpath.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-
-    restored: List[str] = []
-    remaining: List[Dict] = []
+    conn = get_connection(desktop_dir)
     target_name = Path(filename).name if filename else None
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    restored: List[str] = []
 
-    for entry in entries:
-        if entry.get("status") != "archived":
-            remaining.append(entry)
-            continue
-        if target_name and entry.get("filename") != target_name:
-            remaining.append(entry)
-            continue
-        src = Path(entry["destination"])
-        if not src.exists():
-            continue
-        dest = _unique_dest(desktop_dir, entry["filename"])
-        shutil.move(str(src), str(dest))
-        bucket = entry.get("bucket", src.parent.name)
-        _remove_index_entry(src.parent.parent, bucket, src.name)
-        restored.append(str(dest))
+    try:
+        rows = conn.execute(
+            "SELECT id, filename, destination, bucket FROM archive_manifest "
+            "WHERE status = 'archived' AND restored_at IS NULL ORDER BY id ASC"
+        ).fetchall()
 
-    mpath.write_text(json.dumps(remaining, ensure_ascii=False, indent=2), encoding="utf-8")
+        for row in rows:
+            if target_name and row["filename"] != target_name:
+                continue
+            src = Path(row["destination"])
+            if not src.exists():
+                continue
+            dest = _unique_dest(desktop_dir, row["filename"])
+            shutil.move(str(src), str(dest))
+            bucket = row["bucket"] or src.parent.name
+            _remove_index_entry(src.parent.parent, bucket, src.name)
+            conn.execute(
+                "UPDATE archive_manifest SET restored_at = ?, status = 'restored' WHERE id = ?",
+                (now_iso, row["id"]),
+            )
+            restored.append(str(dest))
+
+        conn.commit()
+    finally:
+        conn.close()
+
     return restored

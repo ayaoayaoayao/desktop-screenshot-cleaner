@@ -1,18 +1,17 @@
-"""Zero-rm safe Trash engine with macOS native Trash and sandbox fallback.
+"""Zero-rm safe Trash engine with macOS native Trash and pure-PNG staging bin (v0.4.0).
 
 Deletion safety hierarchy:
 1. macOS native `/usr/bin/trash` (moves directly to system Trash / 废纸篓).
 2. Finder AppleScript fallback (`tell application "Finder" to delete ...`).
-3. Sandbox-safe local staging bin (`<desktop>/.screenshot-trash/`) with a full
-   JSON manifest so files remain 100% recoverable when running inside a
-   sandboxed AI agent that cannot access `~/.Trash` or Finder XPC.
+3. Sandbox-safe local staging bin (`<desktop>/.screenshot-trash/`) storing ONLY
+   image files, while full audit records live safely in
+   `<desktop>/.screenshot-cleaner/cleaner.db` (`trash_manifest` table).
 
 Never calls `os.remove`, `Path.unlink`, or `rm -rf`.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass
@@ -20,16 +19,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .store import get_connection
 
 TRASH_DIR_NAME = ".screenshot-trash"
-MANIFEST_NAME = "manifest.json"
+LEGACY_METADATA_NAMES = {"manifest.json", "archive-manifest.json", "state.json", "metrics.jsonl"}
 
 
 @dataclass
 class TrashResult:
     filename: str
     original_path: str
-    method: str  # macos_trash | finder_applescript | sandbox_staging | skipped | error
+    method: str  # macos_trash | finder_applescript | sandbox_staging | skipped | error | dry_run
     destination: Optional[str] = None
     reason: str = ""
     size_bytes: int = 0
@@ -73,18 +73,29 @@ def _move_to_staging_bin(file_path: Path, desktop_dir: Path) -> Path:
     return dest
 
 
-def _append_manifest(desktop_dir: Path, entry: TrashResult) -> None:
-    staging_dir = desktop_dir / TRASH_DIR_NAME
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = staging_dir / MANIFEST_NAME
-    records: List[Dict] = []
-    if manifest_path.exists():
-        try:
-            records = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            records = []
-    records.append(entry.to_dict())
-    manifest_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+def _record_trash_manifest(desktop_dir: Path, entry: TrashResult) -> None:
+    conn = get_connection(desktop_dir)
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO trash_manifest
+            (filename, original_path, method, destination, reason, size_bytes, timestamp, error, restored_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                entry.filename,
+                entry.original_path,
+                entry.method,
+                entry.destination or "",
+                entry.reason,
+                int(entry.size_bytes),
+                entry.timestamp,
+                entry.error,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def safe_trash_file(
@@ -119,7 +130,7 @@ def safe_trash_file(
 
     err_trash = _try_macos_trash(file_path)
     if err_trash is None:
-        return TrashResult(
+        result = TrashResult(
             filename=file_path.name,
             original_path=str(file_path),
             method="macos_trash",
@@ -128,10 +139,12 @@ def safe_trash_file(
             size_bytes=size_bytes,
             timestamp=now_iso,
         )
+        _record_trash_manifest(desktop_dir, result)
+        return result
 
     err_finder = _try_finder_trash(file_path)
     if err_finder is None:
-        return TrashResult(
+        result = TrashResult(
             filename=file_path.name,
             original_path=str(file_path),
             method="finder_applescript",
@@ -140,6 +153,8 @@ def safe_trash_file(
             size_bytes=size_bytes,
             timestamp=now_iso,
         )
+        _record_trash_manifest(desktop_dir, result)
+        return result
 
     if allow_sandbox_fallback:
         dest = _move_to_staging_bin(file_path, desktop_dir)
@@ -152,7 +167,7 @@ def safe_trash_file(
             size_bytes=size_bytes,
             timestamp=now_iso,
         )
-        _append_manifest(desktop_dir, result)
+        _record_trash_manifest(desktop_dir, result)
         return result
 
     return TrashResult(
@@ -166,17 +181,30 @@ def safe_trash_file(
     )
 
 
-def restore_from_staging(desktop_dir: Path, filename: Optional[str] = None) -> List[Dict]:
-    """Restore one or all screenshots from `.screenshot-trash/` back to Desktop."""
+def list_staged_files(desktop_dir: Path) -> List[Path]:
+    """Return image/screenshot files currently staged in `.screenshot-trash/`."""
     staging_dir = desktop_dir / TRASH_DIR_NAME
     if not staging_dir.is_dir():
         return []
+    return [
+        item
+        for item in sorted(staging_dir.iterdir())
+        if item.is_file() and item.name not in LEGACY_METADATA_NAMES and not item.name.startswith(".")
+    ]
 
+
+def restore_from_staging(desktop_dir: Path, filename: Optional[str] = None) -> List[Dict]:
+    """Restore one or all screenshots from `.screenshot-trash/` back to Desktop."""
+    staged_files = list_staged_files(desktop_dir)
+    if not staged_files:
+        return []
+
+    target_name = Path(filename).name if filename else None
     restored: List[Dict] = []
-    for item in sorted(staging_dir.iterdir()):
-        if not item.is_file() or item.name == MANIFEST_NAME:
-            continue
-        if filename and item.name != filename:
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    for item in staged_files:
+        if target_name and item.name != target_name:
             continue
         target = desktop_dir / item.name
         if target.exists():
@@ -184,23 +212,30 @@ def restore_from_staging(desktop_dir: Path, filename: Optional[str] = None) -> L
             target = desktop_dir / f"{item.stem}_restored_{stamp}{item.suffix}"
         shutil.move(str(item), str(target))
         restored.append({"filename": item.name, "restored_to": str(target)})
+
+    if restored:
+        conn = get_connection(desktop_dir)
+        try:
+            for rec in restored:
+                conn.execute(
+                    "UPDATE trash_manifest SET restored_at = ? WHERE filename = ? AND restored_at IS NULL",
+                    (now_iso, rec["filename"]),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
     return restored
 
 
 def flush_staging_to_system_trash(desktop_dir: Path) -> List[TrashResult]:
-    """Move all staged files in `.screenshot-trash/` into macOS system Trash.
-
-    Run this from a normal macOS Terminal (outside sandbox restrictions) to
-    transfer staged files into `~/.Trash`.
-    """
-    staging_dir = desktop_dir / TRASH_DIR_NAME
-    if not staging_dir.is_dir():
+    """Move all staged files in `.screenshot-trash/` into macOS system Trash."""
+    staged_files = list_staged_files(desktop_dir)
+    if not staged_files:
         return []
 
     results: List[TrashResult] = []
-    for item in sorted(staging_dir.iterdir()):
-        if not item.is_file() or item.name == MANIFEST_NAME:
-            continue
+    for item in staged_files:
         res = safe_trash_file(
             item,
             desktop_dir=desktop_dir,

@@ -1,83 +1,87 @@
 # desktop-screenshot-cleaner
 
-Safe, two-stage macOS desktop screenshot cleaner with **4-state lifecycle triage (`trash` / `keep` / `keep_until` / `ask`)**, **per-screenshot SHA-256 state caching**, **burst cluster grouping**, **72-hour cooldown**, **user feedback rules**, and **shadow-to-auto rollout** — built for both **native macOS automation (`launchd`)** and **sandboxed AI agents (e.g., Gemini Scheduled Actions)**.
+Safe, two-stage macOS desktop screenshot cleaner with **unified SQLite state storage**, **zero-I/O stat-cache scanning**, **2×2 native-sharpness contact-sheet triage (`pack`)**, **4-state lifecycle (`trash` / `keep` / `keep_until` / `ask`)**, **burst cluster grouping**, **72-hour cooldown**, **user feedback rules**, and **shadow-to-auto rollout** — built for both **native macOS automation (`launchd`)** and **sandboxed AI agents (e.g., Gemini Scheduled Actions)**.
 
-> **Core Philosophy**: *Treat Desktop as an inbox, not a warehouse. Local heuristics triage, AI judges semantics once, time-bounded items expire automatically, and every human correction teaches the system.* Never calls `rm`.
+> **Core Philosophy**: *Treat Desktop as an inbox, not a warehouse. Keep metadata physically isolated from Trash, avoid redundant I/O and vision tokens, expire temporary proofs automatically, and never call `rm`.*
 
-## Architecture & Real-World Lessons (v0.3)
+## What's New in v0.4.0 (Empirical Benchmark & Architecture Simplification)
 
-Refined from real macOS desktop screenshot audits (54+ Retina `3456×2234` screenshots audited end-to-end):
+Refined through isolated live-mirror benchmarks and visual inspection on real macOS Retina (`3456×2234`) screenshots:
 
-1. **4-State Lifecycle Triage (`trash` / `keep` / `keep_until` / `ask`)**
-   - **`trash`**: High-confidence redundant captures (exempt from 72h cooldown for hard junk, streaming half-answers, and sensitive transient UI).
-   - **`keep`**: Long-term valuable references (course notes, split-screen complementary AI notes, system configs, permanent receipts).
-   - **`keep_until`**: Time-bounded temporary proofs (refund tracking, shipping/order notices, temporary troubleshooting) that stay quiet until `expires_at` / `ttl_days`, then automatically surface as `expired_review`.
-   - **`ask`**: True gray-zone captures—batched concisely, asked at most once, with user answers persisted to `.screenshot-cleaner-rules.json`.
-2. **Per-Screenshot SHA-256 State Cache (`state.py`)**
-   - Decisions for `keep` and `keep_until` are stored in `~/Desktop/.screenshot-trash/state.json` keyed by SHA-256.
-   - Already-confirmed `keep` and active `keep_until` screenshots report `needs_ai_review: false` and skip pixel decoding + vision review on future runs—saving ~80% of vision tokens and eliminating day-to-day model drift.
-3. **Burst Cluster Grouping (`burst_cluster`)**
-   - Rapid multi-shot captures (4+ screenshots with consecutive gaps `<= 15s`, such as frame-by-frame captures of a demo video) are grouped into `cluster-01`, `cluster-02`, etc., so Stage 2 AI can inspect representative frames and triage the entire burst as a single unit.
-4. **Real-World Semantic Rules Learned in Production**
-   - **Streaming Half-Answers**: When two captures of the same AI chat window occur 1–2 minutes apart and the later capture contains the complete answer, supersede the earlier mid-stream capture as `trash`.
-   - **High-Priority Sensitive Transient UI**: Accidental or temporary captures of password managers, account security pages, CAPTCHA errors, OAuth consent popups, and payment error modals carry zero retention value and increase desktop privacy exposure—bypass the 72h cooldown and trash immediately.
-   - **Financial / Voucher Deduplication**: Keep the cleanest copy of repeated shutdown/policy announcements while strictly preserving every distinct proof (card cancellation, balance, transaction history).
-   - **Split-Screen Sidebar Protection (`sidebar_diff_protected`)**: Complementary study screenshots sharing the same lecture slide with different right-hand AI notes are protected from naive duplicate trashing.
-5. **72-Hour Cooldown, Reliable Recency & Shadow-to-Auto Rollout**
-   - Combines a 72-hour cooldown (`in_cooldown`) with Spotlight's `kMDItemLastUsedDate` (avoiding unreliable POSIX `atime`).
-   - Start in `--mode shadow` (zero file moves) while logging `false_positives` (target `0`) and `avg_ask_per_run` (target `<= 2.0`) to `.screenshot-trash/metrics.jsonl`.
-6. **Zero-`rm` Sandbox-Aware Safe Trash (`trash.py`)**
-   - Tries `/usr/bin/trash` → Finder AppleScript → hidden reversible local staging bin (`~/Desktop/.screenshot-trash/` with `manifest.json`). Restore anytime with `restore`, or flush to `~/.Trash` from a local Terminal with `flush-trash`.
+1. **Physical Isolation + Single SQLite Store (`store.py`)**
+   - All cleaner metadata lives in `<desktop>/.screenshot-cleaner/cleaner.db` (zero external dependencies, Python stdlib `sqlite3` in WAL mode) plus declarative defaults in `<desktop>/.screenshot-cleaner/config.json`.
+   - `<desktop>/.screenshot-trash/` now holds **only** staged PNGs — emptying or flushing staged images can never wipe your state cache, rules, or audit logs.
+   - Seamless, idempotent one-command migration (`migrate`) moves legacy v0.3 JSON/JSONL files intact into `.screenshot-cleaner/legacy-backup/` (zero `rm`).
+2. **Zero-I/O Stat-Cache Fast Path + Batched Spotlight `mdls` (`detector.py`)**
+   - Caches `(filename, size_bytes, mtime_ns) -> (sha256, width, height, stddev_luma, dHashes)` in SQLite `file_index`.
+   - Warm scans of unchanged screenshots skip both SHA-256 disk reads and PIL pixel decoding, while active Spotlight `kMDItemLastUsedDate` lookups run in a single batched `mdls -plist -` call instead of `N` subprocess forks.
+   - Measured on 12 real Retina PNGs (`33 MB`): warm scan drops from `1,253 ms` (cold) to `14.8 ms` with `mdls` (`3.5 ms` without `mdls`, **85×–352× faster**).
+3. **Stage-2 Contact-Sheet Triage Packer (`triage_pack.py` / `pack`)**
+   - Packs `needs_ai_review` screenshots into numbered **2×2 JPEG contact sheets** (`1,544×1,090`, staying below the `1,600 px` AI vision downscale cap for 1:1 native text clarity) with macOS CJK system font headers (`Hiragino Sans GB` / `PingFang`) and multi-threaded PIL decoding.
+   - Automatically collapses multi-shot `burst_cluster` groups (4+ shots within 15s gaps) to 3 representative frames (first, middle, last), cutting Stage-2 image tool calls by **4×–12×**.
+4. **Streamlined CLI & Practical Shadow Graduation (`feedback.py`, `cli.py`)**
+   - Dropped duplicate `trash` alias; unified rollback into `undo --from trash|archive|all` and health/metrics into `status`.
+   - Shadow graduation now tracks **5 cumulative valid runs** (no 7-day calendar expiration), `0` false positives, and `avg_ask_per_run <= 2.0`.
+5. **Opt-In Daily Archiver (`archive.py`, Default `ClipArchive`)**
+   - Archives confirmed permanent `keep` screenshots aged `>= 7` days into `~/Desktop/ClipArchive/YYYY-MM-DD/` while maintaining a clickable `INDEX.md` table. Never touches `keep_until`, `ask`, or unreviewed captures.
+6. **Optional Local Apple Vision OCR (`ocr.py`)**
+   - Opt-in `--ocr` flag uses PyObjC `VNRecognizeTextRequest` when installed locally, degrading gracefully to a zero-latency no-op in sandboxed Python.
 
 ## Quick Start
 
 ```bash
-# Optional: enable split-region dHash and blank-variance detection
+# Optional: enable split-region dHash, blank-variance detection, and `pack` contact sheets
 pip install Pillow
 
-# 1. Scan desktop screenshots (respects state.json cache, burst clusters, 72h cooldown, and saved rules)
+# 1. Migrate legacy v0.3 JSON files (if upgrading) into .screenshot-cleaner/cleaner.db
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop migrate
+
+# 2. Check unified health, cache, staging bin, archive, and shadow graduation status
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop status
+
+# 3. Scan desktop screenshots (stat-cache fast path + SQLite lifecycle state + burst clusters)
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop scan
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop scan --json
 
-# 2. Week-1 Shadow Rollout (4-state report + metrics logging, ZERO files moved)
+# 4. Pack pending `needs_ai_review` screenshots into native-sharpness 2x2 contact sheets
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop pack
+
+# 5. Shadow Rollout (4-state report + metrics logging, ZERO files moved)
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop apply --mode shadow --decisions-json decisions.json
 
-# 3. Pin or set a TTL expiration on a temporary proof directly
+# 6. Auto mode once graduated (5 cumulative valid runs, 0 FP, avg_ask <= 2.0)
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop apply --mode auto --decisions-json decisions.json
+
+# 7. Pin or set a TTL expiration on a temporary proof directly
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop state set "Screenshot 2026-12-25 at 22.18.40.png" \
   --action keep_until --ttl-days 7 --reason "Refund pending 3 business days"
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop state list
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop state clear --prune
 
-# 4. Record a standing user correction rule
+# 8. Record a standing user correction rule or false positive
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop feedback add \
   --action keep_until --rule "Refund and shipping status screenshots should expire for re-review after 7 days"
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop feedback record-fp --count 1 --notes "Misclassified receipt"
 
-# 5. Check 7-day rollout graduation metrics (false_positives == 0 & avg_ask <= 2.0)
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop metrics summary --days 7
+# 9. Opt-in Daily Archiving (default OFF; archives aged permanent `keep` into ~/Desktop/ClipArchive/YYYY-MM-DD/)
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --mode shadow
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --mode auto
 
-# 6. Switch to Auto mode once graduated (moves trash safely & persists keep/keep_until state)
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop apply --mode auto --decisions-json decisions.json
-
-# 7. Opt-in Daily Archiving (default OFF; archives permanent `keep` >= 7 days into YYYY-MM-DD/ folders, never touches `keep_until`)
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --archive-dir ~/Desktop/ScreenshotsArchive --after-days 7 --granularity day --mode shadow
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --archive-dir ~/Desktop/ScreenshotsArchive --after-days 7 --granularity day --mode auto
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --restore
-
-# 8. Restore from sandbox staging bin or flush into macOS system Trash (~/.Trash)
-python3 -m screenshot_cleaner.cli --desktop ~/Desktop restore
+# 10. Unified reversible rollback (`trash`, `archive`, or `all`) & system Trash flush
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop undo --from trash
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop undo --from archive
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop flush-trash
 ```
 
 ## Integrations
 
-- **Gemini Scheduled Actions**: See [`prompts/gemini_scheduled_task.md`](prompts/gemini_scheduled_task.md) for the v0.3 conditional trigger and 4-state lifecycle prompt.
+- **Gemini Scheduled Actions**: See [`prompts/gemini_scheduled_task.md`](prompts/gemini_scheduled_task.md) for the v0.4.0 contact-sheet triage and 4-state lifecycle prompt.
 - **macOS `launchd`**: See [`launchd/com.user.desktop-screenshot-cleaner.plist.example`](launchd/com.user.desktop-screenshot-cleaner.plist.example).
 
 ## Safety Guarantees
 
 - **Strict Filename Allowlist**: Only touches top-level default macOS screenshot filenames (`截屏YYYY-MM-DD HH.MM.SS.png`, `Screenshot YYYY-MM-DD at ...`, `Screen Shot ...`). Subdirectories, PDFs, documents, and manually renamed images are never touched.
 - **Zero Permanent Deletion**: No `rm`, `os.remove`, or `Path.unlink` anywhere in the codebase.
-- **Full Auditability**: Every staged move is logged to `~/Desktop/.screenshot-trash/manifest.json`, lifecycle states to `state.json`, and run metrics to `metrics.jsonl`.
+- **Physical Metadata Isolation**: `.screenshot-cleaner/cleaner.db` and `config.json` are completely separated from `.screenshot-trash/` (pure PNG staging only).
 
 ## Running Tests
 

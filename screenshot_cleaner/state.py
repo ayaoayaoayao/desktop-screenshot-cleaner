@@ -1,6 +1,6 @@
-"""Per-screenshot SHA-256 lifecycle state cache (v0.3).
+"""Per-screenshot SHA-256 lifecycle state cache backed by SQLite (v0.4.0).
 
-Stores `<desktop>/.screenshot-trash/state.json` keyed by file SHA-256:
+Stores records in `<desktop>/.screenshot-cleaner/cleaner.db` (`states` table):
 - Prevents re-sending already-confirmed `keep` screenshots to the vision model
   on every scheduled run (saving tokens and preventing model drift).
 - Supports time-bounded `keep_until` entries (e.g., refund proofs, delivery
@@ -10,36 +10,29 @@ Stores `<desktop>/.screenshot-trash/state.json` keyed by file SHA-256:
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from .trash import TRASH_DIR_NAME
+from .store import db_path, get_connection
 
-STATE_FILENAME = "state.json"
 VALID_STATE_ACTIONS = {"keep", "keep_until"}
 
 
 def state_path(desktop_dir: Path) -> Path:
-    return desktop_dir / TRASH_DIR_NAME / STATE_FILENAME
+    """Return the backing SQLite database path."""
+    return db_path(desktop_dir)
 
 
 def load_state(desktop_dir: Path) -> Dict[str, Dict]:
-    path = state_path(desktop_dir)
-    if not path.exists():
-        return {}
+    conn = get_connection(desktop_dir)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except json.JSONDecodeError:
-        return {}
-
-
-def save_state(desktop_dir: Path, state: Dict[str, Dict]) -> None:
-    path = state_path(desktop_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        rows = conn.execute(
+            "SELECT sha256, filename, action, reason, decided_at, expires_at FROM states"
+        ).fetchall()
+        return {row["sha256"]: dict(row) for row in rows}
+    finally:
+        conn.close()
 
 
 def parse_expiry(
@@ -81,7 +74,6 @@ def record_state(
     if action == "keep_until" and not resolved_expiry:
         raise ValueError("`keep_until` requires `expires_at` or `ttl_days`.")
 
-    state = load_state(desktop_dir)
     entry = {
         "sha256": sha256,
         "filename": filename,
@@ -90,8 +82,24 @@ def record_state(
         "decided_at": ref_now.isoformat(timespec="seconds"),
         "expires_at": resolved_expiry if action == "keep_until" else None,
     }
-    state[sha256] = entry
-    save_state(desktop_dir, state)
+    conn = get_connection(desktop_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO states (sha256, filename, action, reason, decided_at, expires_at)
+            VALUES (:sha256, :filename, :action, :reason, :decided_at, :expires_at)
+            ON CONFLICT(sha256) DO UPDATE SET
+                filename=excluded.filename,
+                action=excluded.action,
+                reason=excluded.reason,
+                decided_at=excluded.decided_at,
+                expires_at=excluded.expires_at
+            """,
+            entry,
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return entry
 
 
@@ -136,24 +144,24 @@ def clear_state(
     clear_all: bool = False,
 ) -> int:
     """Remove entries by filename, sha256, active set pruning, or all."""
-    state = load_state(desktop_dir)
-    if not state:
-        return 0
-
-    before = len(state)
-    if clear_all:
-        state = {}
-    elif sha256:
-        state.pop(sha256, None)
-    elif filename:
-        target = Path(filename).name
-        state = {k: v for k, v in state.items() if v.get("filename") != target}
-    elif active_shas is not None:
-        state = {k: v for k, v in state.items() if k in active_shas}
-    else:
-        return 0
-
-    removed = before - len(state)
-    if removed > 0:
-        save_state(desktop_dir, state)
-    return removed
+    conn = get_connection(desktop_dir)
+    try:
+        if clear_all:
+            cur = conn.execute("DELETE FROM states")
+        elif sha256:
+            cur = conn.execute("DELETE FROM states WHERE sha256 = ?", (sha256,))
+        elif filename:
+            target = Path(filename).name
+            cur = conn.execute("DELETE FROM states WHERE filename = ?", (target,))
+        elif active_shas is not None:
+            if not active_shas:
+                cur = conn.execute("DELETE FROM states")
+            else:
+                placeholders = ",".join("?" for _ in active_shas)
+                cur = conn.execute(f"DELETE FROM states WHERE sha256 NOT IN ({placeholders})", tuple(active_shas))
+        else:
+            return 0
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
