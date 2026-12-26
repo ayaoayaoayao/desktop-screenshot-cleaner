@@ -1,0 +1,247 @@
+"""Opt-in daily/monthly archiver for confirmed long-term `keep` screenshots (v0.3.1).
+
+Design guardrails:
+- Default OFF (only runs when explicitly invoked with `--archive-dir`).
+- Only archives screenshots already confirmed as permanent `keep` (`cached_keep`)
+  whose capture age >= `after_days` (default: 7 days) and not recently opened.
+- NEVER touches `keep_until` (time-bounded proofs), `ask`, `expired_review`,
+  unreviewed screenshots, subdirectories, or user-renamed files.
+- Organizes by capture date (`YYYY-MM-DD` by default, or `YYYY-MM`).
+- Automatically maintains a searchable `<archive_dir>/INDEX.md` table
+  (`Date | File | Summary`) using the saved `state.json` reason.
+- Reversible: logs every move to `<desktop>/.screenshot-trash/archive-manifest.json`
+  and never calls `rm`.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+from urllib.parse import quote
+
+from .detector import scan_desktop
+from .trash import TRASH_DIR_NAME
+
+ARCHIVE_MANIFEST_NAME = "archive-manifest.json"
+INDEX_FILENAME = "INDEX.md"
+INDEX_HEADER = "# Screenshot Archive Index\n\n| Date | File | Summary |\n| --- | --- | --- |\n"
+
+
+@dataclass
+class ArchiveResult:
+    filename: str
+    original_path: str
+    destination: str
+    bucket: str
+    size_bytes: int
+    status: str  # archived | dry_run | error
+    timestamp: str
+    summary: str = ""
+    error: Optional[str] = None
+
+    def to_dict(self) -> Dict:
+        return asdict(self)
+
+
+def archive_manifest_path(desktop_dir: Path) -> Path:
+    return desktop_dir / TRASH_DIR_NAME / ARCHIVE_MANIFEST_NAME
+
+
+def _append_archive_manifest(desktop_dir: Path, entry: Dict) -> None:
+    mpath = archive_manifest_path(desktop_dir)
+    mpath.parent.mkdir(parents=True, exist_ok=True)
+    records: List[Dict] = []
+    if mpath.exists():
+        try:
+            records = json.loads(mpath.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            records = []
+    records.append(entry)
+    mpath.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _append_index_entry(archive_dir: Path, bucket: str, dest: Path, summary: str) -> None:
+    """Append a clickable Markdown row to `<archive_dir>/INDEX.md`."""
+    index_path = archive_dir / INDEX_FILENAME
+    rel_path = f"{bucket}/{dest.name}"
+    encoded_rel = f"{quote(bucket)}/{quote(dest.name)}"
+    clean_summary = (summary or "Confirmed keep").replace("|", "\\|").replace("\n", " ").strip()
+    row = f"| {bucket} | [{dest.name}]({encoded_rel}) | {clean_summary} |\n"
+
+    if not index_path.exists():
+        index_path.write_text(INDEX_HEADER + row, encoding="utf-8")
+        return
+
+    existing = index_path.read_text(encoding="utf-8")
+    if f"({encoded_rel})" in existing or f"[{dest.name}]" in existing and rel_path in existing:
+        return
+    if not existing.endswith("\n"):
+        existing += "\n"
+    index_path.write_text(existing + row, encoding="utf-8")
+
+
+def _remove_index_entry(archive_dir: Path, bucket: str, filename: str) -> None:
+    index_path = archive_dir / INDEX_FILENAME
+    if not index_path.exists():
+        return
+    encoded_rel = f"{quote(bucket)}/{quote(filename)}"
+    lines = index_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [line for line in lines if f"({encoded_rel})" not in line]
+    if len(kept) != len(lines):
+        index_path.write_text("".join(kept), encoding="utf-8")
+
+
+def _parse_spotlight_dt(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.replace(tzinfo=None)
+        except ValueError:
+            continue
+    return None
+
+
+def _unique_dest(dest_dir: Path, filename: str) -> Path:
+    dest = dest_dir / filename
+    if not dest.exists():
+        return dest
+    stem, suffix = Path(filename).stem, Path(filename).suffix
+    idx = 2
+    while (dest_dir / f"{stem} ({idx}){suffix}").exists():
+        idx += 1
+    return dest_dir / f"{stem} ({idx}){suffix}"
+
+
+def archive_eligible_screenshots(
+    desktop_dir: Path,
+    archive_dir: Path,
+    after_days: float = 7.0,
+    granularity: str = "day",
+    dry_run: bool = False,
+    now: Optional[datetime] = None,
+    check_last_used: bool = True,
+    write_index: bool = True,
+) -> List[ArchiveResult]:
+    """Move eligible aged `cached_keep` screenshots into dated archive subfolders."""
+    if granularity not in {"day", "month"}:
+        raise ValueError(f"Invalid granularity: {granularity}. Expected 'day' or 'month'.")
+
+    ref_now = now or datetime.now()
+    min_age_hours = max(0.0, float(after_days) * 24.0)
+    records = scan_desktop(
+        desktop_dir,
+        now=ref_now,
+        check_last_used=check_last_used,
+        use_state_cache=True,
+    )
+
+    results: List[ArchiveResult] = []
+    for rec in records:
+        if rec.recommendation != "cached_keep":
+            continue
+        if rec.age_hours < min_age_hours:
+            continue
+
+        last_used_dt = _parse_spotlight_dt(rec.last_used_at)
+        if last_used_dt is not None:
+            hours_since_use = (ref_now - last_used_dt).total_seconds() / 3600.0
+            if hours_since_use < min_age_hours:
+                continue
+
+        cap_iso = rec.captured_at or rec.mtime_iso
+        bucket = cap_iso[:10] if granularity == "day" else cap_iso[:7]
+        target_dir = archive_dir / bucket
+        src = Path(rec.path)
+        ts = ref_now.isoformat(timespec="seconds")
+        summary = rec.cached_reason or ""
+
+        if dry_run:
+            results.append(
+                ArchiveResult(
+                    filename=rec.filename,
+                    original_path=str(src),
+                    destination=str(target_dir / rec.filename),
+                    bucket=bucket,
+                    size_bytes=rec.size_bytes,
+                    status="dry_run",
+                    timestamp=ts,
+                    summary=summary,
+                )
+            )
+            continue
+
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = _unique_dest(target_dir, rec.filename)
+            shutil.move(str(src), str(dest))
+            if write_index:
+                _append_index_entry(archive_dir, bucket, dest, summary)
+            res = ArchiveResult(
+                filename=rec.filename,
+                original_path=str(src),
+                destination=str(dest),
+                bucket=bucket,
+                size_bytes=rec.size_bytes,
+                status="archived",
+                timestamp=ts,
+                summary=summary,
+            )
+            _append_archive_manifest(desktop_dir, res.to_dict())
+            results.append(res)
+        except OSError as exc:
+            results.append(
+                ArchiveResult(
+                    filename=rec.filename,
+                    original_path=str(src),
+                    destination=str(target_dir / rec.filename),
+                    bucket=bucket,
+                    size_bytes=rec.size_bytes,
+                    status="error",
+                    timestamp=ts,
+                    summary=summary,
+                    error=str(exc),
+                )
+            )
+
+    return results
+
+
+def restore_from_archive(desktop_dir: Path, filename: Optional[str] = None) -> List[str]:
+    """Restore archived screenshots back to Desktop and clean INDEX.md entries."""
+    mpath = archive_manifest_path(desktop_dir)
+    if not mpath.exists():
+        return []
+    try:
+        entries = json.loads(mpath.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+
+    restored: List[str] = []
+    remaining: List[Dict] = []
+    target_name = Path(filename).name if filename else None
+
+    for entry in entries:
+        if entry.get("status") != "archived":
+            remaining.append(entry)
+            continue
+        if target_name and entry.get("filename") != target_name:
+            remaining.append(entry)
+            continue
+        src = Path(entry["destination"])
+        if not src.exists():
+            continue
+        dest = _unique_dest(desktop_dir, entry["filename"])
+        shutil.move(str(src), str(dest))
+        bucket = entry.get("bucket", src.parent.name)
+        _remove_index_entry(src.parent.parent, bucket, src.name)
+        restored.append(str(dest))
+
+    mpath.write_text(json.dumps(remaining, ensure_ascii=False, indent=2), encoding="utf-8")
+    return restored

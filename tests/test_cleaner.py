@@ -294,5 +294,62 @@ class TestFeedbackAndRolloutMetrics(unittest.TestCase):
             self.assertFalse(summary_after_fp["ready_for_auto"])
 
 
+class TestOptInDailyArchiver(unittest.TestCase):
+    def test_archives_only_aged_permanent_keep_by_day_and_restores(self):
+        from screenshot_cleaner.archive import archive_eligible_screenshots, restore_from_archive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            archive_root = desktop / "截图归档"
+            now = datetime(2026, 12, 30, 22, 0, 0)
+
+            old_keep = desktop / "截屏2026-12-20 14.11.56.png"      # 10 days old, permanent keep -> ARCHIVE
+            recent_keep = desktop / "截屏2026-12-28 10.00.00.png"   # 2 days old, permanent keep -> STAY
+            old_temp = desktop / "截屏2026-12-19 22.18.40.png"      # 11 days old, keep_until -> NEVER ARCHIVE
+            for f, tag in [(old_keep, b"old-keep"), (recent_keep, b"recent-keep"), (old_temp, b"old-temp")]:
+                f.write_bytes(tag * 4000)
+
+            record_state(desktop, compute_sha256(old_keep), old_keep.name, action="keep", reason="Course note", now=now)
+            record_state(desktop, compute_sha256(recent_keep), recent_keep.name, action="keep", reason="Recent note", now=now)
+            record_state(
+                desktop,
+                compute_sha256(old_temp),
+                old_temp.name,
+                action="keep_until",
+                expires_at="2027-01-05",
+                reason="Refund pending",
+                now=now,
+            )
+
+            preview = archive_eligible_screenshots(
+                desktop, archive_root, after_days=7.0, granularity="day", dry_run=True, now=now, check_last_used=False
+            )
+            self.assertEqual(len(preview), 1)
+            self.assertEqual(preview[0].filename, old_keep.name)
+            self.assertEqual(preview[0].bucket, "2026-12-20")
+            self.assertTrue(old_keep.exists())
+
+            moved = archive_eligible_screenshots(
+                desktop, archive_root, after_days=7.0, granularity="day", dry_run=False, now=now, check_last_used=False
+            )
+            self.assertEqual(len(moved), 1)
+            self.assertFalse(old_keep.exists())
+            self.assertTrue((archive_root / "2026-12-20" / old_keep.name).exists())
+            self.assertTrue(recent_keep.exists())
+            self.assertTrue(old_temp.exists())
+
+            index_file = archive_root / "INDEX.md"
+            self.assertTrue(index_file.exists())
+            index_txt = index_file.read_text(encoding="utf-8")
+            self.assertIn("2026-12-20", index_txt)
+            self.assertIn("Course note", index_txt)
+            self.assertIn(old_keep.name, index_txt)
+
+            restored = restore_from_archive(desktop, filename=old_keep.name)
+            self.assertEqual(len(restored), 1)
+            self.assertTrue(old_keep.exists())
+            self.assertNotIn(old_keep.name, index_file.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

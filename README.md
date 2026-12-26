@@ -58,7 +58,12 @@ python3 -m screenshot_cleaner.cli --desktop ~/Desktop metrics summary --days 7
 # 6. Switch to Auto mode once graduated (moves trash safely & persists keep/keep_until state)
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop apply --mode auto --decisions-json decisions.json
 
-# 7. Restore from sandbox staging bin or flush into macOS system Trash (~/.Trash)
+# 7. Opt-in Daily Archiving (default OFF; archives permanent `keep` >= 7 days into YYYY-MM-DD/ folders, never touches `keep_until`)
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --archive-dir ~/Desktop/ScreenshotsArchive --after-days 7 --granularity day --mode shadow
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --archive-dir ~/Desktop/ScreenshotsArchive --after-days 7 --granularity day --mode auto
+python3 -m screenshot_cleaner.cli --desktop ~/Desktop archive --restore
+
+# 8. Restore from sandbox staging bin or flush into macOS system Trash (~/.Trash)
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop restore
 python3 -m screenshot_cleaner.cli --desktop ~/Desktop flush-trash
 ```

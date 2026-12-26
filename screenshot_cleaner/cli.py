@@ -1,4 +1,4 @@
-"""Command-line interface for desktop-screenshot-cleaner (v0.3)."""
+"""Command-line interface for desktop-screenshot-cleaner (v0.3.1)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .archive import archive_eligible_screenshots, restore_from_archive
 from .detector import HAS_PIL, compute_sha256, scan_desktop
 from .feedback import add_rule, load_rules, record_metrics, summarize_metrics
 from .state import clear_state, list_state_entries, record_state
@@ -109,7 +110,6 @@ def cmd_apply(args: argparse.Namespace) -> int:
             )
         )
 
-    # Persist per-screenshot lifecycle state cache in auto mode (or when --update-state is explicit)
     should_update_state = (not is_shadow and not args.no_state_update) or args.update_state
     state_updated: List[Dict] = []
     if should_update_state:
@@ -130,6 +130,17 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 ttl_days=item.get("ttl_days"),
             )
             state_updated.append(entry)
+
+    archive_results = []
+    if args.archive_dir:
+        archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "截图归档") if args.archive_dir else (desktop / "截图归档")
+        archive_results = archive_eligible_screenshots(
+            desktop_dir=desktop,
+            archive_dir=archive_dir,
+            after_days=args.archive_after_days,
+            granularity=args.archive_granularity,
+            dry_run=is_shadow,
+        )
 
     freed = sum(
         r.size_bytes
@@ -156,16 +167,50 @@ def cmd_apply(args: argparse.Namespace) -> int:
             "keep": len(keep_items),
             "keep_until": len(keep_until_items),
             "ask": len(ask_items),
+            "archived": len(archive_results),
         },
         "freed_bytes": freed,
         "freed_human": _format_mb(freed),
         "state_updated_count": len(state_updated),
         "trash_results": [r.to_dict() for r in results],
+        "archive_results": [r.to_dict() for r in archive_results],
         "ask_items": ask_items,
         "keep_items": keep_items,
         "keep_until_items": keep_until_items,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    desktop = Path(args.desktop).expanduser().resolve()
+    if args.restore:
+        restored = restore_from_archive(desktop, filename=args.filename)
+        print(json.dumps({"restored_count": len(restored), "restored": restored}, ensure_ascii=False, indent=2))
+        return 0
+    archive_dir = Path(args.archive_dir).expanduser().resolve() if args.archive_dir else (desktop / "截图归档")
+    is_dry = (args.mode == "shadow") or args.dry_run
+    results = archive_eligible_screenshots(
+        desktop_dir=desktop,
+        archive_dir=archive_dir,
+        after_days=args.after_days,
+        granularity=args.granularity,
+        dry_run=is_dry,
+    )
+    print(
+        json.dumps(
+            {
+                "mode": "shadow" if is_dry else "auto",
+                "archive_dir": str(archive_dir),
+                "after_days": args.after_days,
+                "granularity": args.granularity,
+                "archived_count": len(results),
+                "results": [r.to_dict() for r in results],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -257,7 +302,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="desktop-screenshot-cleaner",
-        description="Safe, two-stage macOS desktop screenshot cleaner (v0.3).",
+        description="Safe, two-stage macOS desktop screenshot cleaner (v0.3.1).",
     )
     parser.add_argument(
         "--desktop",
@@ -294,8 +339,21 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-metrics", action="store_true", help="Skip appending to metrics.jsonl.")
         p.add_argument("--update-state", action="store_true", help="Persist keep/keep_until decisions to state.json even in shadow mode.")
         p.add_argument("--no-state-update", action="store_true", help="Skip updating state.json in auto mode.")
+        p.add_argument("--archive-dir", default=None, help="Optional opt-in archive root for aged permanent keep screenshots (default: disabled).")
+        p.add_argument("--archive-after-days", type=float, default=7.0, help="Minimum age in days before archiving permanent keep screenshots (default: 7).")
+        p.add_argument("--archive-granularity", choices=["day", "month"], default="day", help="Archive subfolder granularity: day (YYYY-MM-DD, default) or month (YYYY-MM).")
         p.add_argument("--no-sandbox-fallback", action="store_true", help="Fail instead of using .screenshot-trash.")
         p.set_defaults(func=cmd_apply)
+
+    p_arch = sub.add_parser("archive", help="Opt-in daily/monthly archiver for aged permanent keep screenshots (never touches keep_until).")
+    p_arch.add_argument("--archive-dir", default=None, help="Archive root directory (default: <desktop>/截图归档).")
+    p_arch.add_argument("--after-days", type=float, default=7.0, help="Minimum age in days before archiving (default: 7).")
+    p_arch.add_argument("--granularity", choices=["day", "month"], default="day", help="Folder granularity: day (YYYY-MM-DD, default) or month (YYYY-MM).")
+    p_arch.add_argument("--mode", choices=["shadow", "auto"], default="shadow", help="shadow (preview only) or auto (move eligible keep screenshots).")
+    p_arch.add_argument("--dry-run", action="store_true", help="Preview without moving files.")
+    p_arch.add_argument("--restore", action="store_true", help="Restore archived screenshots back to Desktop.")
+    p_arch.add_argument("--filename", default=None, help="Specific filename to restore when using --restore.")
+    p_arch.set_defaults(func=cmd_archive)
 
     p_state = sub.add_parser("state", help="Manage per-screenshot SHA-256 lifecycle state cache (keep / keep_until).")
     st_sub = p_state.add_subparsers(dest="st_cmd", required=True)
