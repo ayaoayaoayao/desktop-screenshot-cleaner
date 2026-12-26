@@ -50,8 +50,8 @@ def add_rule(
     source_file: Optional[str] = None,
 ) -> Dict:
     """Append a deduplicated user correction rule."""
-    if action not in {"trash", "keep", "ask"}:
-        raise ValueError(f"Invalid rule action: {action}. Expected trash, keep, or ask.")
+    if action not in {"trash", "keep", "keep_until", "ask"}:
+        raise ValueError(f"Invalid rule action: {action}. Expected trash, keep, keep_until, or ask.")
 
     cleaned_rule = rule.strip()
     if not cleaned_rule:

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desktop-screenshot-cleaner"
-version = "0.2.0"
-description = "Safe, two-stage macOS desktop screenshot cleaner with 3-tier triage, 72h cooldown, feedback rules, and shadow rollout."
+version = "0.3.0"
+description = "Safe, two-stage macOS desktop screenshot cleaner with lifecycle state caching, keep_until TTL review, burst clustering, feedback rules, and shadow rollout."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"

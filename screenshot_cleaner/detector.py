@@ -1,13 +1,15 @@
-"""Screenshot discovery and local heuristic pre-screening (v0.2).
+"""Screenshot discovery and local heuristic pre-screening (v0.3).
 
-Designed as Stage 1 of a two-stage (local rules + AI 3-tier visual review) pipeline:
+Designed as Stage 1 of a two-stage (local rules + AI lifecycle triage) pipeline:
 - Strictly matches top-level default macOS screenshot filenames (Chinese & English).
 - Never touches subdirectories, non-screenshot files, or user-renamed images.
+- Integrates per-screenshot SHA-256 lifecycle state cache (`.screenshot-trash/state.json`)
+  to skip re-reviewing already-confirmed `keep` / active `keep_until` captures and
+  automatically surface `expired_review` captures once their TTL passes.
+- Groups rapid multi-shot bursts into `burst_cluster` batches so Stage 2 AI can
+  triage video-frame captures as a single unit.
 - Tracks capture age (72h cooldown protection) and macOS Spotlight last-used date
   (`kMDItemLastUsedDate`, avoiding unreliable POSIX atime).
-- Detects micro/blank accidental captures, exact duplicates, burst captures,
-  and empirically calibrated visual similarity pairs without auto-trashing
-  text-heavy split-screen study notes.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from .state import evaluate_state_entry, load_state
 
 try:
     from PIL import Image, ImageStat
@@ -55,9 +59,15 @@ class ScreenshotRecord:
     main_dhash: Optional[str] = None
     sidebar_dhash: Optional[str] = None
     flags: List[str] = field(default_factory=list)
-    recommendation: str = "ai_review"  # auto_trash_candidate | protect_sidebar_diff | similar_pair_review | ai_review
+    recommendation: str = "ai_review"
     reason: str = ""
     related_to: Optional[str] = None
+    burst_cluster_id: Optional[str] = None
+    burst_cluster_size: int = 1
+    cached_action: Optional[str] = None
+    cached_reason: Optional[str] = None
+    expires_at: Optional[str] = None
+    needs_ai_review: bool = True
 
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -138,19 +148,76 @@ def inspect_image(
     if not HAS_PIL:
         return None, None, None, None, None, None
 
-    with Image.open(path) as img:
-        w, h = img.size
-        gray = img.convert("L")
-        stat = ImageStat.Stat(gray)
-        stddev = round(float(stat.stddev[0]), 2)
+    try:
+        with Image.open(path) as img:
+            w, h = img.size
+            gray = img.convert("L")
+            stat = ImageStat.Stat(gray)
+            stddev = round(float(stat.stddev[0]), 2)
 
-        full_h = _dhash(gray)
-        split_x = max(1, int(w * 0.70))
-        main_crop = gray.crop((0, 0, split_x, h))
-        sidebar_crop = gray.crop((split_x, 0, w, h))
-        main_h = _dhash(main_crop)
-        sidebar_h = _dhash(sidebar_crop) if (w - split_x) >= 16 else full_h
-        return w, h, stddev, full_h, main_h, sidebar_h
+            full_h = _dhash(gray)
+            split_x = max(1, int(w * 0.70))
+            main_crop = gray.crop((0, 0, split_x, h))
+            sidebar_crop = gray.crop((split_x, 0, w, h))
+            main_h = _dhash(main_crop)
+            sidebar_h = _dhash(sidebar_crop) if (w - split_x) >= 16 else full_h
+            return w, h, stddev, full_h, main_h, sidebar_h
+    except OSError:
+        return None, None, None, None, None, None
+
+
+def _annotate_burst_clusters(
+    records: List[ScreenshotRecord],
+    cluster_gap_seconds: int = 15,
+    cluster_min_size: int = 4,
+) -> None:
+    """Group consecutive rapid-fire screenshots into named burst clusters."""
+    if len(records) < cluster_min_size:
+        return
+
+    clusters: List[List[ScreenshotRecord]] = []
+    current: List[ScreenshotRecord] = [records[0]]
+
+    for rec in records[1:]:
+        prev = current[-1]
+        if rec.captured_at and prev.captured_at:
+            delta = (
+                datetime.fromisoformat(rec.captured_at) - datetime.fromisoformat(prev.captured_at)
+            ).total_seconds()
+        else:
+            delta = float("inf")
+
+        if 0 <= delta <= cluster_gap_seconds:
+            current.append(rec)
+        else:
+            if len(current) >= cluster_min_size:
+                clusters.append(current)
+            current = [rec]
+
+    if len(current) >= cluster_min_size:
+        clusters.append(current)
+
+    for cluster_idx, members in enumerate(clusters, start=1):
+        cid = f"cluster-{cluster_idx:02d}"
+        span_sec = 0
+        if members[0].captured_at and members[-1].captured_at:
+            span_sec = int(
+                (
+                    datetime.fromisoformat(members[-1].captured_at)
+                    - datetime.fromisoformat(members[0].captured_at)
+                ).total_seconds()
+            )
+        for member in members:
+            member.burst_cluster_id = cid
+            member.burst_cluster_size = len(members)
+            if "burst_cluster" not in member.flags:
+                member.flags.append("burst_cluster")
+            if member.recommendation == "ai_review":
+                member.recommendation = "burst_cluster_review"
+                member.reason = (
+                    f"Part of {len(members)}-shot burst {cid} ({span_sec}s span) — "
+                    f"inspect representative frames and triage as a cluster"
+                )
 
 
 def scan_desktop(
@@ -158,17 +225,21 @@ def scan_desktop(
     micro_bytes_threshold: int = 25_000,
     blank_stddev_threshold: float = 12.0,
     burst_window_seconds: int = 10,
+    cluster_gap_seconds: int = 15,
+    cluster_min_size: int = 4,
     near_dup_hamming: int = 6,
     sidebar_diff_hamming: int = 10,
     cooldown_hours: float = 72.0,
     now: Optional[datetime] = None,
     check_last_used: bool = True,
+    use_state_cache: bool = True,
 ) -> List[ScreenshotRecord]:
-    """Scan top-level desktop screenshots and annotate heuristic signals."""
+    """Scan top-level desktop screenshots and annotate heuristic + lifecycle signals."""
     if not desktop_dir.is_dir():
         raise FileNotFoundError(f"Desktop directory not found: {desktop_dir}")
 
     ref_now = now or datetime.now()
+    state_cache = load_state(desktop_dir) if use_state_cache else {}
 
     candidates: List[Tuple[datetime, Path]] = []
     for entry in desktop_dir.iterdir():
@@ -184,10 +255,19 @@ def scan_desktop(
     for cap_dt, path in candidates:
         st = path.stat()
         sha = compute_sha256(path)
-        w, h, stddev, full_h, main_h, side_h = inspect_image(path)
+        cached_entry = state_cache.get(sha)
+        cached_status = evaluate_state_entry(cached_entry, now=ref_now) if cached_entry else "none"
+        skip_vision_for_cache = cached_status in {"cached_keep", "cached_keep_until"}
+
+        # Skip heavy pixel decoding when already settled in state cache
+        if skip_vision_for_cache:
+            w = h = stddev = full_h = main_h = side_h = None
+        else:
+            w, h, stddev, full_h, main_h, side_h = inspect_image(path)
+
         age_hours = max(0.0, round((ref_now - cap_dt).total_seconds() / 3600.0, 2))
         in_cooldown = age_hours < cooldown_hours
-        last_used = query_macos_last_used(path) if check_last_used else None
+        last_used = query_macos_last_used(path) if (check_last_used and not skip_vision_for_cache) else None
 
         rec = ScreenshotRecord(
             filename=path.name,
@@ -207,16 +287,56 @@ def scan_desktop(
             sidebar_dhash=side_h,
         )
 
-        # 1. Exact duplicate check (bypasses cooldown)
+        # 1. Exact duplicate check (bypasses cooldown and state cache)
         if sha in seen_sha:
             rec.flags.append("exact_duplicate")
             rec.recommendation = "auto_trash_candidate"
+            rec.needs_ai_review = False
             rec.related_to = seen_sha[sha]
             rec.reason = f"Exact byte-for-byte duplicate of {seen_sha[sha]}"
-        else:
-            seen_sha[sha] = path.name
+            records.append(rec)
+            continue
+        seen_sha[sha] = path.name
 
-        # 2. Micro / blank accidental screenshot check (bypasses cooldown)
+        # 2. Lifecycle state cache check (`cached_keep`, `cached_keep_until`, `expired_review`)
+        if cached_status == "cached_keep":
+            rec.flags.append("cached_keep")
+            rec.recommendation = "cached_keep"
+            rec.needs_ai_review = False
+            rec.cached_action = "keep"
+            rec.cached_reason = cached_entry.get("reason")
+            rec.reason = (
+                f"Cached keep (decided {cached_entry.get('decided_at', '?')}): "
+                f"{cached_entry.get('reason') or 'Previously confirmed valuable'}"
+            )
+            records.append(rec)
+            continue
+        if cached_status == "cached_keep_until":
+            rec.flags.append("cached_keep_until")
+            rec.recommendation = "cached_keep_until"
+            rec.needs_ai_review = False
+            rec.cached_action = "keep_until"
+            rec.cached_reason = cached_entry.get("reason")
+            rec.expires_at = cached_entry.get("expires_at")
+            rec.reason = (
+                f"Temporary keep until {cached_entry.get('expires_at')}: "
+                f"{cached_entry.get('reason') or 'Active temporary proof'}"
+            )
+            records.append(rec)
+            continue
+        if cached_status == "expired_review":
+            rec.flags.append("expired_review")
+            rec.recommendation = "expired_review"
+            rec.needs_ai_review = True
+            rec.cached_action = "keep_until"
+            rec.cached_reason = cached_entry.get("reason")
+            rec.expires_at = cached_entry.get("expires_at")
+            rec.reason = (
+                f"Temporary keep expired at {cached_entry.get('expires_at')} — "
+                f"re-verify if still needed or trash ({cached_entry.get('reason') or ''})"
+            ).strip()
+
+        # 3. Micro / blank accidental screenshot check (bypasses cooldown)
         is_tiny_area = (w is not None and h is not None and (w * h) < 120_000)
         is_micro_file = st.st_size < micro_bytes_threshold
         is_low_info = (stddev is not None and stddev < blank_stddev_threshold)
@@ -224,25 +344,32 @@ def scan_desktop(
         if is_micro_file and (is_low_info or is_tiny_area):
             rec.flags.append("micro_blank_accidental")
             rec.recommendation = "auto_trash_candidate"
+            rec.needs_ai_review = False
             rec.reason = f"Tiny low-information capture ({st.st_size} B, stddev={stddev})"
         elif is_low_info:
             rec.flags.append("low_variance_blank")
             if rec.recommendation == "ai_review":
                 rec.reason = f"Very low visual variance (stddev={stddev}); likely blank/empty screen"
 
-        # 3. Cooldown annotation for non-hard-junk captures
-        if in_cooldown and rec.recommendation != "auto_trash_candidate":
+        # 4. Cooldown annotation for non-hard-junk captures
+        if in_cooldown and rec.recommendation not in {"auto_trash_candidate", "expired_review"}:
             rec.flags.append("cooldown_protected")
 
         records.append(rec)
 
-    # 4. Pairwise burst & split-region similarity analysis
-    for idx, curr in enumerate(records):
-        if "exact_duplicate" in curr.flags:
-            continue
+    # 5. Multi-shot burst cluster detection (active uncached records)
+    active_records = [r for r in records if r.needs_ai_review and "exact_duplicate" not in r.flags]
+    _annotate_burst_clusters(
+        active_records,
+        cluster_gap_seconds=cluster_gap_seconds,
+        cluster_min_size=cluster_min_size,
+    )
+
+    # 6. Pairwise burst & split-region similarity analysis (active records only)
+    for idx, curr in enumerate(active_records):
         curr_dt = datetime.fromisoformat(curr.captured_at) if curr.captured_at else None
 
-        for prev in records[:idx]:
+        for prev in active_records[:idx]:
             if curr_dt and prev.captured_at:
                 prev_dt = datetime.fromisoformat(prev.captured_at)
                 delta_sec = abs((curr_dt - prev_dt).total_seconds())
