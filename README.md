@@ -1,4 +1,4 @@
-# desktop-screenshot-cleaner
+# Screenshot Cleaner · macOS 桌面截图清理
 
 Safe, two-stage macOS desktop screenshot cleaner with **unified SQLite state storage**, **zero-I/O stat-cache scanning**, **2×2 native-sharpness contact-sheet triage (`pack`)**, **4-state lifecycle (`trash` / `keep` / `keep_until` / `ask`)**, **burst cluster grouping**, **72-hour cooldown**, **user feedback rules**, and **shadow-to-auto rollout** — built for both **native macOS automation (`launchd`)** and **sandboxed AI agents (e.g., Gemini Scheduled Actions)**.
 
